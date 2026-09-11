@@ -4,7 +4,7 @@ use std::fs::File;
 use geo::{Contains, LineString, Point, Polygon};
 use osmpbfreader::{NodeId, OsmId, OsmObj, OsmPbfReader, Relation};
 
-use crate::extractor::check_pbf_archives;
+use crate::download::ExistingFileMode;
 
 type Ring = Vec<(f64, f64)>;
 
@@ -65,9 +65,9 @@ pub fn _load_osm_boundary(
     name_filter: &str,
     admin_level: &str,
     archive_path: &str,
-    download: bool,
+    mode: ExistingFileMode,
 ) -> Vec<(Ring, Vec<Ring>)> {
-    let pbf_path = check_pbf_archives(city_name, archive_path, download)
+    let pbf_path = crate::download::download(&city_name.into(), &archive_path.into(), mode)
         .expect("Download failed or Path not existing");
     let file = File::open(&pbf_path).expect("Could not open pbf file");
     let mut pbf = OsmPbfReader::new(file);
@@ -141,7 +141,8 @@ mod tests {
 
     #[test]
     fn integration_test_osm_boundary() {
-        let polygons = _load_osm_boundary("Bruegge", "Brugge", "9", "data", false);
+        let polygons =
+            _load_osm_boundary("Bruegge", "Brugge", "9", "data", ExistingFileMode::LocalOnly);
         assert!(!polygons.is_empty());
         let (shell, _holes) = &polygons[0];
         assert!(shell.len() > 3);

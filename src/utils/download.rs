@@ -7,6 +7,7 @@ use log::info;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub enum ExistingFileMode {
+    LocalOnly,
     Overwrite,
     Reuse,
     Error,
@@ -48,6 +49,7 @@ fn download_source(
                 )
                 .into());
             }
+            ExistingFileMode::LocalOnly => unreachable!("LocalOnly is handled before download_source is called"),
         }
     }
     info!("Downloading file");
@@ -65,5 +67,18 @@ pub fn download(
     mode: ExistingFileMode,
 ) -> Result<PathBuf> {
     let (filename, url) = get_bbbike_source(source_name).expect("Not available at source BBBike");
+    if let ExistingFileMode::LocalOnly = mode {
+        let filepath = Path::new(target_dir).join(&filename);
+        if filepath.exists() {
+            info!("Using local PBF at {}", filepath.display());
+            return Ok(filepath);
+        } else {
+            return Err(format!(
+                "File {} not found; use a download mode to fetch it",
+                filepath.display()
+            )
+            .into());
+        }
+    }
     download_source(&url, &filename, target_dir, mode)
 }

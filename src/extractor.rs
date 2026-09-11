@@ -7,31 +7,9 @@ use crate::struct_to_dataframe;
 use geo::{LineString, Polygon};
 use log::info;
 use polars::frame::DataFrame;
+use crate::download::ExistingFileMode;
 use std::fs::File;
-use std::io::{self, BufWriter, Error, ErrorKind};
-use std::path::{Path, PathBuf};
-
-pub(crate) fn check_pbf_archives(
-    city_name: &str,
-    archive_path: &str,
-    download: bool,
-) -> Result<PathBuf, Error> {
-    let pbf_path;
-    if download {
-        pbf_path = crate::download::download(&city_name.into(), &archive_path.into())
-            .expect("Error in Download");
-    } else {
-        pbf_path =
-            Path::new(archive_path).join(Path::new(&(city_name.to_lowercase() + ".osm.pbf")));
-        if !pbf_path.exists() {
-            return Err(Error::new(
-                ErrorKind::NotFound,
-                format!("FileNotFoundError: {}", pbf_path.to_str().unwrap()),
-            ));
-        }
-    }
-    return Ok(pbf_path);
-}
+use std::io::{self, BufWriter};
 
 fn get_edge_outpath(outpath: &str, city_name: &str, network_type: &str) -> String {
     let mut outpath_edges = get_outpath(outpath, city_name, network_type);
@@ -61,10 +39,10 @@ pub fn _load_osm_pois(
     nodes_to_match_path: Option<&str>,
     nodes_to_match_df: Option<&DataFrame>,
     outpath: &str,
-    download: bool,
+    mode: ExistingFileMode,
 ) -> DataFrame {
     let bounding_box = Polygon::new(LineString::from(geometry_vec), vec![]);
-    let pbf_path = check_pbf_archives(city_name, archive_path, download)
+    let pbf_path = crate::download::download(&city_name.into(), &archive_path.into(), mode)
         .expect("Download failed or Path not existing");
 
     // Then give kdtree to PoiLoader, or create it inside of PoiLoader from nodes from csv
@@ -116,10 +94,10 @@ pub fn _load_osm_walking(
     geometry_vec: Vec<(f64, f64)>,
     archive_path: &str,
     outpath: &str,
-    download: bool,
+    mode: ExistingFileMode,
 ) -> (DataFrame, DataFrame) {
     let bounding_box = Polygon::new(LineString::from(geometry_vec), vec![]);
-    let pbf_path = check_pbf_archives(city_name, archive_path, download)
+    let pbf_path = crate::download::download(&city_name.into(), &archive_path.into(), mode)
         .expect("Download failed or Path not existing");
     let osm_loader: Loader<WalkingEdgeFilter> = OsmLoaderBuilder::default()
         .edge_filter(WalkingEdgeFilter)
@@ -141,10 +119,10 @@ pub fn _load_osm_cycling(
     reverse_edges: &bool,
     archive_path: &str,
     outpath: &str,
-    download: bool,
+    mode: ExistingFileMode,
 ) -> (DataFrame, DataFrame) {
     let bounding_box = Polygon::new(LineString::from(geometry_vec), vec![]);
-    let pbf_path = check_pbf_archives(city_name, archive_path, download)
+    let pbf_path = crate::download::download(&city_name.into(), &archive_path.into(), mode)
         .expect("Download failed or Path not existing");
     let osm_loader: Loader<BicycleEdgeFilter> = OsmLoaderBuilder::default()
         .edge_filter(BicycleEdgeFilter)
@@ -164,10 +142,10 @@ pub fn _load_osm_driving(
     geometry_vec: Vec<(f64, f64)>,
     archive_path: &str,
     outpath: &str,
-    download: bool,
+    mode: ExistingFileMode,
 ) -> (DataFrame, DataFrame) {
     let bounding_box = Polygon::new(LineString::from(geometry_vec), vec![]);
-    let pbf_path = check_pbf_archives(city_name, archive_path, download)
+    let pbf_path = crate::download::download(&city_name.into(), &archive_path.into(), mode)
         .expect("Download failed or Path not existing");
     let osm_loader: Loader<CarEdgeFilter> = OsmLoaderBuilder::default()
         .edge_filter(CarEdgeFilter)
@@ -221,8 +199,13 @@ mod tests {
             (3.22183, 51.20887),
             (3.22183, 51.20391),
         ];
-        let (nodes, edges) =
-            _load_osm_walking("Bruegge", bounding_box.clone(), "data", "test", false);
+        let (nodes, edges) = _load_osm_walking(
+            "Bruegge",
+            bounding_box.clone(),
+            "data",
+            "test",
+            ExistingFileMode::LocalOnly,
+        );
         assert_eq!(nodes.shape(), (1813, 3));
         assert_eq!(edges.shape(), (4032, 3));
     }
@@ -242,7 +225,7 @@ mod tests {
             &false,
             "data",
             "test",
-            false,
+            ExistingFileMode::LocalOnly,
         );
         assert_eq!(nodes.shape(), (1653, 3));
         assert_eq!(edges.shape(), (3325, 3));
@@ -257,8 +240,13 @@ mod tests {
             (3.22183, 51.20887),
             (3.22183, 51.20391),
         ];
-        let (nodes, edges) =
-            _load_osm_driving("Bruegge", bounding_box.clone(), "data", "test", false);
+        let (nodes, edges) = _load_osm_driving(
+            "Bruegge",
+            bounding_box.clone(),
+            "data",
+            "test",
+            ExistingFileMode::LocalOnly,
+        );
         assert_eq!(nodes.shape(), (470, 3));
         assert_eq!(edges.shape(), (659, 3));
     }
@@ -279,7 +267,7 @@ mod tests {
             Some("test/bruegge_poitest_walking_nodes.parquet"),
             None,
             "test",
-            false,
+            ExistingFileMode::LocalOnly,
         );
         assert_eq!(result.shape(), (287, 6));
     }
