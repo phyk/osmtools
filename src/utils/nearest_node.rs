@@ -57,6 +57,21 @@ mod tests {
     use super::*;
     use polars::df;
 
+    use crate::utils::test_utils::assert_distance_eq;
+
+    /// Coordinates and ids must match exactly; the trailing distance column
+    /// comes out of a CRS transform and is compared with a tolerance.
+    fn assert_row_eq(row: &[AnyValue], expected: &[AnyValue]) {
+        assert_eq!(row.len(), expected.len());
+        let (dist, rest) = row.split_last().unwrap();
+        let (exp_dist, exp_rest) = expected.split_last().unwrap();
+        assert_eq!(rest, exp_rest);
+        match (dist, exp_dist) {
+            (AnyValue::Float64(a), AnyValue::Float64(b)) => assert_distance_eq(*a, *b),
+            other => panic!("expected Float64 distances, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_adding_nodes_same_crs() -> Result<(), Box<dyn error::Error>> {
         let add_df = df![
@@ -133,9 +148,7 @@ mod tests {
                     polars::prelude::AnyValue::UInt64(3),
                     polars::prelude::AnyValue::Float64(219.77669311702834),
                 ];
-                row.iter().zip(target.iter()).for_each(|(a, b)| {
-                    assert_eq!(a, b);
-                });
+                assert_row_eq(&row, &target);
                 row = df.get(1).unwrap();
                 let target = vec![
                     polars::prelude::AnyValue::Float64(50.9481067),
@@ -144,9 +157,7 @@ mod tests {
                     polars::prelude::AnyValue::UInt64(1),
                     polars::prelude::AnyValue::Float64(186.32441829502295),
                 ];
-                row.iter().zip(target.iter()).for_each(|(a, b)| {
-                    assert_eq!(a, b);
-                });
+                assert_row_eq(&row, &target);
             }
             Err(err) => panic!("No Error allowed in this test: {err:?}"),
         };
