@@ -16,6 +16,7 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 use super::pbf::{MetricIndices, Node};
+use super::speed_class::SpeedClass;
 use super::units::*;
 
 use geo::{Distance, Euclidean};
@@ -58,39 +59,6 @@ pub trait NodeMetric<T>: Metric {
 
 pub trait CostMetric<T>: Metric {
     fn calc(&self, costs: &[f64], map: &MetricIndices) -> MetricResult<T>;
-}
-
-#[allow(dead_code)]
-fn bounded_speed(tags: &Tags, driver_max: f64) -> MetricResult<KilometersPerHour> {
-    let street_type = tags.get("highway").map(smartstring::alias::String::as_ref);
-    let tag_speed = match street_type {
-        Some("motorway") | Some("trunk") => driver_max,
-        Some("primary") => 100.0,
-        Some("secondary") | Some("trunk_link") => 80.0,
-        Some("motorway_link")
-        | Some("primary_link")
-        | Some("secondary_link")
-        | Some("tertiary")
-        | Some("tertiary_link") => 70.0,
-        Some("service") => 30.0,
-        Some("living_street") => 5.0,
-        _ => 50.0,
-    };
-
-    let max_speed_tag = tags.get("maxspeed");
-    let max_speed = match max_speed_tag.map(smartstring::alias::String::as_ref) {
-        Some("none") => Some(driver_max),
-        Some("walk") | Some("DE:walk") => Some(10.0),
-        Some("living_street") | Some("DE:living_street") => Some(10.0),
-        Some(s) => s.parse().ok(),
-        None => None,
-    };
-
-    let speed = match max_speed {
-        Some(s) if s > 0.0 && s <= driver_max => s,
-        _ => tag_speed.min(driver_max),
-    };
-    Ok(KilometersPerHour(speed))
 }
 
 #[allow(dead_code)]
@@ -308,6 +276,12 @@ impl TagMetric<f64> for EdgeCount {
 
 pub trait EdgeFilter: Clone {
     fn is_invalid(&self, tags: &Tags) -> bool;
+    /// Per-way speed-limit classification written as the `maxspeed_kmh`,
+    /// `maxspeed_zone` and `highway` edge columns; `None` (the default)
+    /// writes nulls, meaning "use the mode's speed".
+    fn speed_class(&self, _tags: &Tags) -> Option<SpeedClass> {
+        None
+    }
 }
 
 #[allow(dead_code)]
@@ -399,6 +373,10 @@ impl EdgeFilter for WalkingEdgeFilter {
 pub struct CarEdgeFilter;
 
 impl EdgeFilter for CarEdgeFilter {
+    fn speed_class(&self, tags: &Tags) -> Option<SpeedClass> {
+        Some(SpeedClass::from_tags(tags))
+    }
+
     fn is_invalid(&self, tags: &Tags) -> bool {
         let street_type = tags.get("highway").map(smartstring::alias::String::as_ref);
         matches!(
@@ -428,8 +406,28 @@ impl EdgeFilter for CarEdgeFilter {
 #[cfg(test)]
 mod tests {
     use crate::pbfextractor::metrics;
+    use crate::utils::test_utils::assert_distance_eq;
 
     use super::*;
+    use crate::pbfextractor::speed_class::{Highway, SpeedZone};
+
+    fn tags(kv: &[(&str, &str)]) -> Tags {
+        let mut t = Tags::new();
+        for (k, v) in kv {
+            t.insert((*k).into(), (*v).into());
+        }
+        t
+    }
+
+    #[test]
+    fn only_car_classifies_speed() {
+        let primary = tags(&[("highway", "primary"), ("maxspeed", "DE:urban")]);
+        let class = CarEdgeFilter.speed_class(&primary).unwrap();
+        assert_eq!(class.maxspeed_kmh, None);
+        assert_eq!(class.maxspeed_zone, Some(SpeedZone::Urban));
+        assert_eq!(class.highway, Some(Highway::Primary));
+        assert!(WalkingEdgeFilter.speed_class(&primary).is_none());
+    }
 
     #[test]
     fn test_distance_with_crs() {
@@ -448,7 +446,7 @@ mod tests {
 
         let dist: Result<metrics::Meters, MetricError> =
             Distance_.calc(&source, &target, from_crs, to_crs);
-        assert_eq!(dist.unwrap(), Meters(18.315216245523892));
+        assert_distance_eq(dist.unwrap().0, 18.315216245523892);
 
         let source = Node {
             osm_id: 1,
@@ -465,6 +463,6 @@ mod tests {
 
         let dist: Result<metrics::Meters, MetricError> =
             Distance_.calc(&source, &target, from_crs, to_crs);
-        assert_eq!(dist.unwrap(), Meters(4.418689127008047));
+        assert_distance_eq(dist.unwrap().0, 4.418689127008047);
     }
 }

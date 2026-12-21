@@ -20,6 +20,7 @@ use osmpbfreader::{OsmObj, OsmPbfReader, Way};
 use proj4rs::transform::{Transform, TransformClosure};
 
 use super::metrics::{Distance_, EdgeFilter, NodeMetric};
+use super::speed_class::SpeedClass;
 use log::debug;
 use std::cmp::Ordering;
 use std::collections::hash_map::HashMap;
@@ -148,7 +149,6 @@ impl<Filter: EdgeFilter> Loader<Filter> {
 
         let (id_sender, id_receiver) = channel();
         let set_receiver = self.collect_node_ids(id_receiver);
-
         let mut edges: Vec<Edge> = reader
             .par_iter()
             .flat_map(|obj| {
@@ -244,12 +244,21 @@ impl<Filter: EdgeFilter> Loader<Filter> {
         } else {
             is_one_way = self.is_one_way(w);
         }
+        let speed_class = self.edge_filter.speed_class(&w.tags);
         for (index, node) in w.nodes[0..(w.nodes.len() - 1)].iter().enumerate() {
             id_sender.send(*node).expect("could not send id to id set");
-            let edge = Edge::new(node.0 as OsmNodeId, w.nodes[index + 1].0 as OsmNodeId);
+            let edge = Edge::with_speed_class(
+                node.0 as OsmNodeId,
+                w.nodes[index + 1].0 as OsmNodeId,
+                speed_class,
+            );
             edges.push(edge);
             if !is_one_way {
-                let edge = Edge::new(w.nodes[index + 1].0 as OsmNodeId, node.0 as OsmNodeId);
+                let edge = Edge::with_speed_class(
+                    w.nodes[index + 1].0 as OsmNodeId,
+                    node.0 as OsmNodeId,
+                    speed_class,
+                );
                 edges.push(edge);
             }
         }
@@ -294,6 +303,9 @@ impl<Filter: EdgeFilter> Loader<Filter> {
                 result = e1.dest_osm.cmp(&e2.dest_osm);
             }
             if result == Ordering::Equal {
+                result = e1.speed_class.cmp(&e2.speed_class);
+            }
+            if result == Ordering::Equal {
                 result = e1
                     .length
                     .partial_cmp(&e2.length)
@@ -309,7 +321,12 @@ impl<Filter: EdgeFilter> Loader<Filter> {
         for i in 1..edges.len() {
             let first = &edges[i - 1];
             let second = &edges[i];
-            if !(first.source_osm == second.source_osm && first.dest_osm == second.dest_osm) {
+            // Parallel edges with a different speed class are all kept: which one
+            // is faster depends on the consumer's km/h mapping.
+            if !(first.source_osm == second.source_osm
+                && first.dest_osm == second.dest_osm
+                && first.speed_class == second.speed_class)
+            {
                 continue;
             }
             if first.length <= second.length {
@@ -359,15 +376,26 @@ pub struct Edge {
     pub source_osm: OsmNodeId,
     pub dest_osm: OsmNodeId,
     pub length: f64,
+    /// Speed-limit classification; `None` for networks that do not classify
+    /// (the mode's own speed applies).
+    pub speed_class: Option<SpeedClass>,
 }
 
 impl Edge {
     pub fn new(source_osm: OsmNodeId, dest_osm: OsmNodeId) -> Edge {
-        let dist = -1.0;
+        Edge::with_speed_class(source_osm, dest_osm, None)
+    }
+
+    pub fn with_speed_class(
+        source_osm: OsmNodeId,
+        dest_osm: OsmNodeId,
+        speed_class: Option<SpeedClass>,
+    ) -> Edge {
         Edge {
             source_osm,
             dest_osm,
-            length: dist,
+            length: -1.0,
+            speed_class,
         }
     }
 }
@@ -377,5 +405,6 @@ impl PartialEq for Edge {
         self.source_osm == rhs.source_osm
             && self.dest_osm == rhs.dest_osm
             && self.length == rhs.length
+            && self.speed_class == rhs.speed_class
     }
 }

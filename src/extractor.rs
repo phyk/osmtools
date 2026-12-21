@@ -1,13 +1,16 @@
+use crate::download::ExistingFileMode;
 use crate::pbfextractor::metrics::{
     BicycleEdgeFilter, CarEdgeFilter, EdgeFilter, WalkingEdgeFilter,
 };
 use crate::pbfextractor::node_pbf::PoiLoaderBuilder;
-use crate::pbfextractor::pbf::{Loader, OsmLoaderBuilder};
+use crate::pbfextractor::pbf::{Edge, Loader, OsmLoaderBuilder};
+use crate::pbfextractor::speed_class::{Highway, SpeedZone};
 use crate::struct_to_dataframe;
 use geo::{LineString, Polygon};
 use log::info;
+use polars::df;
 use polars::frame::DataFrame;
-use crate::download::ExistingFileMode;
+use polars::prelude::PolarsResult;
 use std::fs::File;
 use std::io::{self, BufWriter};
 
@@ -175,8 +178,7 @@ fn write_graph<T: EdgeFilter>(
     info!("Writing edges to {}", outpath_edges);
 
     let mut parquet_writer = polars_io::parquet::write::ParquetWriter::new(edge_writer);
-    let mut df_edges: polars::prelude::DataFrame =
-        struct_to_dataframe!(edges, [source_osm, dest_osm, length]).unwrap();
+    let mut df_edges = edges_to_dataframe(&edges).unwrap();
     parquet_writer.finish(&mut df_edges).unwrap();
 
     info!("Writing nodes to {}", outpath_nodes);
@@ -184,6 +186,27 @@ fn write_graph<T: EdgeFilter>(
     let mut df_nodes = struct_to_dataframe!(nodes, [osm_id, lat, long]).unwrap();
     parquet_writer.finish(&mut df_nodes).unwrap();
     Ok((df_nodes, df_edges))
+}
+
+/// Edge table; the speed-class columns are null for networks that do not
+/// classify speed. Zone and highway are strings, to be cast to an Enum of
+/// `SpeedZone::ALL` / `Highway::ALL` by the consumer.
+fn edges_to_dataframe(edges: &[Edge]) -> PolarsResult<DataFrame> {
+    let class = |e: &Edge| e.speed_class.unwrap_or_default();
+    df! {
+        "source_osm" => edges.iter().map(|e| e.source_osm).collect::<Vec<_>>(),
+        "dest_osm" => edges.iter().map(|e| e.dest_osm).collect::<Vec<_>>(),
+        "length" => edges.iter().map(|e| e.length).collect::<Vec<_>>(),
+        "maxspeed_kmh" => edges.iter().map(|e| class(e).maxspeed_kmh).collect::<Vec<_>>(),
+        "maxspeed_zone" => edges
+            .iter()
+            .map(|e| class(e).maxspeed_zone.map(SpeedZone::as_str))
+            .collect::<Vec<_>>(),
+        "highway" => edges
+            .iter()
+            .map(|e| class(e).highway.map(Highway::as_str))
+            .collect::<Vec<_>>(),
+    }
 }
 
 #[cfg(test)]
@@ -207,7 +230,8 @@ mod tests {
             ExistingFileMode::LocalOnly,
         );
         assert_eq!(nodes.shape(), (1813, 3));
-        assert_eq!(edges.shape(), (4032, 3));
+        assert_eq!(edges.shape(), (4032, 6));
+        assert_eq!(edges.column("highway").unwrap().null_count(), 4032);
     }
 
     #[test]
@@ -228,7 +252,7 @@ mod tests {
             ExistingFileMode::LocalOnly,
         );
         assert_eq!(nodes.shape(), (1653, 3));
-        assert_eq!(edges.shape(), (3325, 3));
+        assert_eq!(edges.shape(), (3325, 6));
     }
 
     #[test]
@@ -248,7 +272,10 @@ mod tests {
             ExistingFileMode::LocalOnly,
         );
         assert_eq!(nodes.shape(), (470, 3));
-        assert_eq!(edges.shape(), (659, 3));
+        assert_eq!(edges.shape(), (659, 6));
+        // Every car edge has a road class; limits are only as tagged.
+        assert_eq!(edges.column("highway").unwrap().null_count(), 0);
+        assert!(edges.column("maxspeed_kmh").unwrap().null_count() < 659);
     }
 
     #[test]
