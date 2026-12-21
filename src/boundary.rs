@@ -141,8 +141,13 @@ mod tests {
 
     #[test]
     fn integration_test_osm_boundary() {
-        let polygons =
-            _load_osm_boundary("Bruegge", "Brugge", "9", "data", ExistingFileMode::LocalOnly);
+        let polygons = _load_osm_boundary(
+            "Bruegge",
+            "Brugge",
+            "9",
+            "data",
+            ExistingFileMode::LocalOnly,
+        );
         assert!(!polygons.is_empty());
         let (shell, _holes) = &polygons[0];
         assert!(shell.len() > 3);

@@ -1,8 +1,8 @@
 use super::sources::get_bbbike_source;
+use log::info;
 use std::fs::{create_dir_all, remove_file, File};
 use std::io::{copy, Cursor};
 use std::path::{Path, PathBuf};
-use log::info;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -36,7 +36,9 @@ fn download_source(
                 return Ok(filepath_buf);
             }
             ExistingFileMode::Overwrite => {
-                info!("Deleting file {filename} because it already existed at the specified location");
+                info!(
+                    "Deleting file {filename} because it already existed at the specified location"
+                );
                 match remove_file(filepath) {
                     Ok(_) => (),
                     Err(error) => panic!("Problem removing the existing pbf file: {error:?}"),
@@ -49,7 +51,9 @@ fn download_source(
                 )
                 .into());
             }
-            ExistingFileMode::LocalOnly => unreachable!("LocalOnly is handled before download_source is called"),
+            ExistingFileMode::LocalOnly => {
+                unreachable!("LocalOnly is handled before download_source is called")
+            }
         }
     }
     info!("Downloading file");
