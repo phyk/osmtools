@@ -1,9 +1,9 @@
 use crate::download::ExistingFileMode;
 use crate::pbfextractor::metrics::{
-    BicycleEdgeFilter, CarEdgeFilter, EdgeFilter, WalkingEdgeFilter,
+    BicycleEdgeFilter, CarEdgeFilter, WalkingEdgeFilter,
 };
 use crate::pbfextractor::node_pbf::PoiLoaderBuilder;
-use crate::pbfextractor::pbf::{Edge, Loader, OsmLoaderBuilder};
+use crate::pbfextractor::pbf::{load_networks, Edge, Network, Node};
 use crate::pbfextractor::speed_class::{Highway, SpeedZone};
 use crate::struct_to_dataframe;
 use geo::{LineString, Polygon};
@@ -13,6 +13,7 @@ use polars::frame::DataFrame;
 use polars::prelude::PolarsResult;
 use std::fs::File;
 use std::io::{self, BufWriter};
+use std::path::PathBuf;
 
 fn get_edge_outpath(outpath: &str, city_name: &str, network_type: &str) -> String {
     let mut outpath_edges = get_outpath(outpath, city_name, network_type);
@@ -69,7 +70,7 @@ pub fn _load_osm_pois(
     let output_file_nodes = File::create(outpath_nodes).unwrap();
     let node_writer = BufWriter::new(output_file_nodes);
 
-    let parquet_writer = polars_io::parquet::write::ParquetWriter::new(node_writer);
+    let parquet_writer = polars::io::parquet::write::ParquetWriter::new(node_writer);
     let mut df = struct_to_dataframe!(
         nodes,
         [
@@ -86,97 +87,86 @@ pub fn _load_osm_pois(
     df
 }
 
-pub fn _load_osm_walking(
-    city_name: &str,
-    geometry_vec: Vec<(f64, f64)>,
-    archive_path: &str,
-    outpath: &str,
-    mode: ExistingFileMode,
-) -> (DataFrame, DataFrame) {
-    let bounding_box = Polygon::new(LineString::from(geometry_vec), vec![]);
-    let pbf_path = crate::download::download(&city_name.into(), &archive_path.into(), mode)
-        .expect("Download failed or Path not existing");
-    let osm_loader: Loader<WalkingEdgeFilter> = OsmLoaderBuilder::default()
-        .edge_filter(WalkingEdgeFilter)
-        .target_crs(4839u16)
-        .filter_geometry(bounding_box)
-        .pbf_path(pbf_path)
-        .reverse_edges(true)
-        .build()
-        .expect("Parameter missing");
-    let outpath_edges = get_edge_outpath(outpath, city_name, "walking");
-    let outpath_nodes = get_node_outpath(outpath, city_name, "walking");
-
-    // let graph = flate2::write::GzEncoder::new(graph, flate2::Compression::best());
-    write_graph(&osm_loader, &outpath_edges, &outpath_nodes).expect("Error in writing")
-}
-pub fn _load_osm_cycling(
-    city_name: &str,
-    geometry_vec: Vec<(f64, f64)>,
-    reverse_edges: &bool,
-    archive_path: &str,
-    outpath: &str,
-    mode: ExistingFileMode,
-) -> (DataFrame, DataFrame) {
-    let bounding_box = Polygon::new(LineString::from(geometry_vec), vec![]);
-    let pbf_path = crate::download::download(&city_name.into(), &archive_path.into(), mode)
-        .expect("Download failed or Path not existing");
-    let osm_loader: Loader<BicycleEdgeFilter> = OsmLoaderBuilder::default()
-        .edge_filter(BicycleEdgeFilter)
-        .target_crs(4839u16)
-        .filter_geometry(bounding_box)
-        .pbf_path(pbf_path)
-        .reverse_edges(*reverse_edges)
-        .build()
-        .expect("Parameter missing");
-    let outpath_edges = get_edge_outpath(outpath, city_name, "cycling");
-    let outpath_nodes = get_node_outpath(outpath, city_name, "cycling");
-    // let graph = flate2::write::GzEncoder::new(graph, flate2::Compression::best());
-    write_graph(&osm_loader, &outpath_edges, &outpath_nodes).expect("Error in writing")
-}
-pub fn _load_osm_driving(
-    city_name: &str,
-    geometry_vec: Vec<(f64, f64)>,
-    archive_path: &str,
-    outpath: &str,
-    mode: ExistingFileMode,
-) -> (DataFrame, DataFrame) {
-    let bounding_box = Polygon::new(LineString::from(geometry_vec), vec![]);
-    let pbf_path = crate::download::download(&city_name.into(), &archive_path.into(), mode)
-        .expect("Download failed or Path not existing");
-    let osm_loader: Loader<CarEdgeFilter> = OsmLoaderBuilder::default()
-        .edge_filter(CarEdgeFilter)
-        .target_crs(4839u16)
-        .filter_geometry(bounding_box)
-        .pbf_path(pbf_path)
-        .build()
-        .expect("Parameter missing");
-    let outpath_edges = get_edge_outpath(outpath, city_name, "driving");
-    let outpath_nodes = get_node_outpath(outpath, city_name, "driving");
-    // let graph = flate2::write::GzEncoder::new(graph, flate2::Compression::best());
-    write_graph(&osm_loader, &outpath_edges, &outpath_nodes).expect("Error in writing")
+/// Walking, cycling and driving networks, each as `(nodes, edges)`.
+pub struct NetworkFrames {
+    pub walking: (DataFrame, DataFrame),
+    pub cycling: (DataFrame, DataFrame),
+    pub driving: (DataFrame, DataFrame),
 }
 
-fn write_graph<T: EdgeFilter>(
-    l: &Loader<T>,
-    outpath_edges: &str,
-    outpath_nodes: &str,
+const TARGET_CRS: u16 = 4839;
+
+fn pbf_path_and_geometry(
+    city_name: &str,
+    geometry_vec: Vec<(f64, f64)>,
+    archive_path: &str,
+    mode: ExistingFileMode,
+) -> (PathBuf, Polygon) {
+    let bounding_box = Polygon::new(LineString::from(geometry_vec), vec![]);
+    let pbf_path = crate::download::download(&city_name.into(), &archive_path.into(), mode)
+        .expect("Download failed or Path not existing");
+    (pbf_path, bounding_box)
+}
+
+/// Loads the walking, cycling and driving networks with two passes over the
+/// pbf file in total, instead of two per network. Each network's nodes and
+/// edges are also written as parquet files to `outpath`.
+pub fn _load_osm_networks(
+    city_name: &str,
+    geometry_vec: Vec<(f64, f64)>,
+    cycling_reverse_edges: &bool,
+    archive_path: &str,
+    outpath: &str,
+    mode: ExistingFileMode,
+) -> NetworkFrames {
+    let (pbf_path, bounding_box) =
+        pbf_path_and_geometry(city_name, geometry_vec, archive_path, mode);
+    let networks = [
+        Network {
+            edge_filter: &WalkingEdgeFilter,
+            reverse_edges: true,
+        },
+        Network {
+            edge_filter: &BicycleEdgeFilter,
+            reverse_edges: *cycling_reverse_edges,
+        },
+        Network {
+            edge_filter: &CarEdgeFilter,
+            reverse_edges: false,
+        },
+    ];
+    let graphs = load_networks(&pbf_path, Some(&bounding_box), 4326, TARGET_CRS, &networks);
+    let [walking, cycling, driving] =
+        <[_; 3]>::try_from(graphs).unwrap_or_else(|_| panic!("Expected one graph per network"));
+    let write = |(nodes, edges): (Vec<Node>, Vec<Edge>), network_type: &str| {
+        write_graph(&nodes, &edges, outpath, city_name, network_type).expect("Error in writing")
+    };
+    NetworkFrames {
+        walking: write(walking, "walking"),
+        cycling: write(cycling, "cycling"),
+        driving: write(driving, "driving"),
+    }
+}
+
+fn write_graph(
+    nodes: &[Node],
+    edges: &[Edge],
+    outpath: &str,
+    city_name: &str,
+    network_type: &str,
 ) -> Result<(DataFrame, DataFrame), io::Error> {
-    let output_file_edges = File::create(outpath_edges).unwrap();
-    let output_file_nodes = File::create(outpath_nodes).unwrap();
-    let edge_writer = BufWriter::new(output_file_edges);
-    let node_writer = BufWriter::new(output_file_nodes);
-
-    let (nodes, edges) = l.load_graph();
+    let outpath_edges = get_edge_outpath(outpath, city_name, network_type);
+    let outpath_nodes = get_node_outpath(outpath, city_name, network_type);
+    let edge_writer = BufWriter::new(File::create(&outpath_edges)?);
+    let node_writer = BufWriter::new(File::create(&outpath_nodes)?);
 
     info!("Writing edges to {}", outpath_edges);
-
-    let mut parquet_writer = polars_io::parquet::write::ParquetWriter::new(edge_writer);
-    let mut df_edges = edges_to_dataframe(&edges).unwrap();
+    let mut parquet_writer = polars::io::parquet::write::ParquetWriter::new(edge_writer);
+    let mut df_edges = edges_to_dataframe(edges).unwrap();
     parquet_writer.finish(&mut df_edges).unwrap();
 
     info!("Writing nodes to {}", outpath_nodes);
-    parquet_writer = polars_io::parquet::write::ParquetWriter::new(node_writer);
+    parquet_writer = polars::io::parquet::write::ParquetWriter::new(node_writer);
     let mut df_nodes = struct_to_dataframe!(nodes, [osm_id, lat, long]).unwrap();
     parquet_writer.finish(&mut df_nodes).unwrap();
     Ok((df_nodes, df_edges))
@@ -208,7 +198,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn integration_test_osm_walking() {
+    fn integration_test_osm_networks() {
         let bounding_box = vec![
             (3.22183, 51.20391),
             (3.23663, 51.20391),
@@ -216,41 +206,43 @@ mod tests {
             (3.22183, 51.20887),
             (3.22183, 51.20391),
         ];
-        let (nodes, edges) = _load_osm_walking(
+        let networks = _load_osm_networks(
             "Bruegge",
-            bounding_box.clone(),
-            "data",
-            "test",
-            ExistingFileMode::LocalOnly,
-        );
-        assert_eq!(nodes.shape(), (1813, 3));
-        assert_eq!(edges.shape(), (4032, 6));
-        assert_eq!(edges.column("highway").unwrap().null_count(), 4032);
-    }
-
-    #[test]
-    fn integration_test_osm_cycling() {
-        let bounding_box = vec![
-            (3.22183, 51.20391),
-            (3.23663, 51.20391),
-            (3.23663, 51.20887),
-            (3.22183, 51.20887),
-            (3.22183, 51.20391),
-        ];
-        let (nodes, edges) = _load_osm_cycling(
-            "Bruegge",
-            bounding_box.clone(),
+            bounding_box,
             &false,
             "data",
             "test",
             ExistingFileMode::LocalOnly,
         );
+
+        let (nodes, edges) = networks.walking;
+        assert_eq!(nodes.shape(), (1813, 3));
+        assert_eq!(edges.shape(), (4032, 6));
+        assert_eq!(edges.column("highway").unwrap().null_count(), 4032);
+
+        let (nodes, edges) = networks.cycling;
         assert_eq!(nodes.shape(), (1653, 3));
         assert_eq!(edges.shape(), (3325, 6));
+
+        let (nodes, edges) = networks.driving;
+        assert_eq!(nodes.shape(), (470, 3));
+        assert_eq!(edges.shape(), (659, 6));
+        // Every car edge has a road class; limits are only as tagged.
+        assert_eq!(edges.column("highway").unwrap().null_count(), 0);
+        assert!(edges.column("maxspeed_kmh").unwrap().null_count() < 659);
+
+        for network_type in ["walking", "cycling", "driving"] {
+            for file in [
+                get_node_outpath("test", "Bruegge", network_type),
+                get_edge_outpath("test", "Bruegge", network_type),
+            ] {
+                assert!(std::path::Path::new(&file).exists(), "{file}");
+            }
+        }
     }
 
     #[test]
-    fn integration_test_osm_driving() {
+    fn integration_test_osm_networks_cycling_reverse_edges() {
         let bounding_box = vec![
             (3.22183, 51.20391),
             (3.23663, 51.20391),
@@ -258,18 +250,25 @@ mod tests {
             (3.22183, 51.20887),
             (3.22183, 51.20391),
         ];
-        let (nodes, edges) = _load_osm_driving(
-            "Bruegge",
-            bounding_box.clone(),
-            "data",
-            "test",
-            ExistingFileMode::LocalOnly,
-        );
-        assert_eq!(nodes.shape(), (470, 3));
-        assert_eq!(edges.shape(), (659, 6));
-        // Every car edge has a road class; limits are only as tagged.
-        assert_eq!(edges.column("highway").unwrap().null_count(), 0);
-        assert!(edges.column("maxspeed_kmh").unwrap().null_count() < 659);
+        // Own directory, so this never writes the files the other test checks.
+        let tmp = std::env::temp_dir().join(format!("osmtools_reverse_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let load = |reverse| {
+            _load_osm_networks(
+                "Bruegge",
+                bounding_box.clone(),
+                &reverse,
+                "data",
+                tmp.to_str().unwrap(),
+                ExistingFileMode::LocalOnly,
+            )
+        };
+        let (one_way, both_ways) = (load(false), load(true));
+        // Reversing adds the opposite direction of one-way cycling edges only.
+        assert!(both_ways.cycling.1.height() > one_way.cycling.1.height());
+        assert!(both_ways.walking.1.equals_missing(&one_way.walking.1));
+        assert!(both_ways.driving.1.equals_missing(&one_way.driving.1));
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

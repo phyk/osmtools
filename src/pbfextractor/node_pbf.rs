@@ -7,7 +7,7 @@ use log::debug;
 use log::warn;
 use osmpbfreader::{Node, OsmObj, OsmPbfReader};
 use polars::prelude::DataFrame;
-use polars_io::SerReader;
+use polars::io::SerReader;
 use proj4rs::Proj;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
@@ -99,7 +99,7 @@ impl PoiLoaderBuilder {
         match File::open(value.into()) {
             Ok(file) => {
                 let node_reader = BufReader::new(file);
-                let reader = polars_io::parquet::read::ParquetReader::new(node_reader)
+                let reader = polars::io::parquet::read::ParquetReader::new(node_reader)
                     .read_parallel(polars::prelude::ParallelStrategy::Auto);
                 let df = reader.finish().unwrap();
                 new.nodes_to_match_polars(df)

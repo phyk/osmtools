@@ -28,9 +28,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Display;
 use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::thread::spawn;
+use std::path::Path;
 
 pub type MetricIndices = BTreeMap<String, usize>;
 #[derive(Debug)]
@@ -50,294 +48,234 @@ impl Display for LoaderBuildError {
     }
 }
 
-pub struct Loader<Filter: EdgeFilter> {
-    pbf_path: PathBuf,
-    edge_filter: Filter,
-    filter_geometry: Option<Polygon>,
-    pub source_crs: u16,
-    pub target_crs: u16,
-    reverse_edges: bool,
+/// Object-safe view of an [`EdgeFilter`], so networks with different filter
+/// types can be loaded together.
+pub trait WayFilter {
+    fn is_invalid(&self, tags: &osmpbfreader::Tags) -> bool;
+    fn speed_class(&self, tags: &osmpbfreader::Tags) -> Option<SpeedClass>;
 }
 
-#[derive(Default)]
-pub struct OsmLoaderBuilder<Filter: EdgeFilter> {
-    pbf_path: Option<PathBuf>,
-    edge_filter: Option<Filter>,
-    filter_geometry: Option<Polygon>,
-    target_crs: Option<u16>,
-    reverse_edges: Option<bool>,
-}
-
-#[allow(dead_code)]
-impl<Filter: EdgeFilter> OsmLoaderBuilder<Filter> {
-    pub fn pbf_path<VALUE: Into<PathBuf>>(&mut self, value: VALUE) -> &mut Self {
-        let new = self;
-        new.pbf_path = Some(value.into());
-        new
+impl<F: EdgeFilter> WayFilter for F {
+    fn is_invalid(&self, tags: &osmpbfreader::Tags) -> bool {
+        EdgeFilter::is_invalid(self, tags)
     }
-    pub fn pbf_path_from_str<VALUE: Into<String>>(&mut self, value: VALUE) -> &mut Self {
-        let new = self;
-        new.pbf_path = Some(Path::new(&value.into()).to_path_buf());
-        new
-    }
-    pub fn edge_filter<VALUE: Into<Filter>>(&mut self, value: VALUE) -> &mut Self {
-        let new = self;
-        new.edge_filter = Some(value.into());
-        new
-    }
-    pub fn filter_geometry<VALUE: Into<Polygon>>(&mut self, value: VALUE) -> &mut Self {
-        let new = self;
-        new.filter_geometry = Some(value.into());
-        new
-    }
-    pub fn target_crs<VALUE: Into<u16>>(&mut self, value: VALUE) -> &mut Self {
-        let new = self;
-        new.target_crs = Some(value.into());
-        new
-    }
-    pub fn reverse_edges<VALUE: Into<bool>>(&mut self, value: VALUE) -> &mut Self {
-        let new = self;
-        new.reverse_edges = Some(value.into());
-        new
-    }
-    pub fn build(&self) -> Result<Loader<Filter>, LoaderBuildError> {
-        let target_crs = self
-            .target_crs
-            .as_ref()
-            .expect("Requires CRS to be set for any calculation");
-        let source_crs = 4326;
-        Ok(Loader {
-            pbf_path: match self.pbf_path {
-                Some(ref value) => Clone::clone(value),
-                None => {
-                    return Err(LoaderBuildError {
-                        source: "pbf_path".into(),
-                    })
-                }
-            },
-            edge_filter: match self.edge_filter {
-                Some(ref value) => Clone::clone(value),
-                None => {
-                    return Err(LoaderBuildError {
-                        source: "edge_filter".into(),
-                    })
-                }
-            },
-            filter_geometry: Clone::clone(&self.filter_geometry),
-            source_crs,
-            target_crs: *target_crs,
-            reverse_edges: match self.reverse_edges {
-                Some(ref value) => Clone::clone(value),
-                None => false,
-            },
-        })
+    fn speed_class(&self, tags: &osmpbfreader::Tags) -> Option<SpeedClass> {
+        EdgeFilter::speed_class(self, tags)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-impl<Filter: EdgeFilter> Loader<Filter> {
-    /// Loads the graph from a pbf file.
-    pub fn load_graph(&self) -> (Vec<Node>, Vec<Edge>) {
-        debug!(
-            "Extracting data out of: {}",
-            self.pbf_path
-                .to_str()
-                .expect("Path could not be converted to string")
-        );
-        let fs = File::open(self.pbf_path.as_path()).unwrap();
-        let mut reader = OsmPbfReader::new(fs);
+/// One network to extract: which ways belong to it and whether every way is
+/// traversable in both directions.
+#[derive(Clone, Copy)]
+pub struct Network<'a> {
+    pub edge_filter: &'a dyn WayFilter,
+    pub reverse_edges: bool,
+}
 
-        let (id_sender, id_receiver) = channel();
-        let set_receiver = self.collect_node_ids(id_receiver);
-        let mut edges: Vec<Edge> = reader
-            .par_iter()
-            .flat_map(|obj| {
-                if let Ok(OsmObj::Way(w)) = obj {
-                    self.process_way(&w, &id_sender)
-                } else {
-                    Vec::new()
+/// Loads several networks from one pbf file, reading it exactly twice: one
+/// pass over the ways (every network's filter runs on each way) and one pass
+/// over the nodes referenced by any network.
+///
+/// Returns one `(nodes, edges)` per network, in the order of `networks`. Each
+/// result is the same as loading that network on its own: its nodes are those
+/// referenced by its own ways (and inside `filter_geometry`), in pbf order.
+pub fn load_networks(
+    pbf_path: &Path,
+    filter_geometry: Option<&Polygon>,
+    source_crs: u16,
+    target_crs: u16,
+    networks: &[Network],
+) -> Vec<(Vec<Node>, Vec<Edge>)> {
+    debug!(
+        "Extracting data out of: {}",
+        pbf_path
+            .to_str()
+            .expect("Path could not be converted to string")
+    );
+    let fs = File::open(pbf_path).unwrap();
+    let mut reader = OsmPbfReader::new(fs);
+
+    let mut edges: Vec<Vec<Edge>> = networks.iter().map(|_| Vec::new()).collect();
+    let mut id_sets: Vec<FxHashSet<osmpbfreader::NodeId>> =
+        networks.iter().map(|_| FxHashSet::default()).collect();
+    for obj in reader.par_iter() {
+        if let Ok(OsmObj::Way(w)) = obj {
+            for (i, network) in networks.iter().enumerate() {
+                if process_way(network, &w, &mut edges[i]) {
+                    id_sets[i].extend(w.nodes.iter().copied());
                 }
-            })
-            .collect();
-        debug!("Collected {} edges", edges.len());
-        reader.rewind().expect("Can't rewind pbf file!");
-        drop(id_sender);
+            }
+        }
+    }
+    for (i, e) in edges.iter().enumerate() {
+        debug!("Collected {} edges for network {}", e.len(), i);
+    }
+    reader.rewind().expect("Can't rewind pbf file!");
 
-        let id_set = set_receiver.recv().expect("Did not get node ids");
-        let mut skipped_nodes = 0;
-
-        let mut nodes: Vec<Node> = reader
-            .par_iter()
-            .filter_map(|obj| {
-                if let Ok(OsmObj::Node(n)) = obj {
-                    if id_set.contains(&n.id) {
-                        let lat = f64::from(n.decimicro_lat) / 10_000_000.0;
-                        let lng = f64::from(n.decimicro_lon) / 10_000_000.0;
-                        let point = geo::Point::new(lng, lat);
-                        if self
-                            .filter_geometry
-                            .as_ref()
-                            .is_some_and(|f| !f.contains(&point))
-                        {
-                            skipped_nodes += 1;
-                            None
-                        } else {
-                            Some(Node::new(n.id.0.try_into().unwrap(), lat, lng))
-                        }
-                    } else {
-                        None
-                    }
-                } else {
+    let union_of_sets: FxHashSet<osmpbfreader::NodeId>;
+    let union = if let [ids] = id_sets.as_slice() {
+        ids
+    } else {
+        union_of_sets = id_sets.iter().flatten().copied().collect();
+        &union_of_sets
+    };
+    let mut skipped_nodes = 0;
+    let all_nodes: Vec<Node> = reader
+        .par_iter()
+        .filter_map(|obj| match obj {
+            Ok(OsmObj::Node(n)) if union.contains(&n.id) => {
+                let lat = f64::from(n.decimicro_lat) / 10_000_000.0;
+                let lng = f64::from(n.decimicro_lon) / 10_000_000.0;
+                let point = geo::Point::new(lng, lat);
+                if filter_geometry.is_some_and(|f| !f.contains(&point)) {
+                    skipped_nodes += 1;
                     None
-                }
-            })
-            .collect();
-
-        debug!("Collected {} nodes", nodes.len());
-        if self.filter_geometry.is_some() {
-            debug!("Filtering nodes and edges based on geometry");
-            let map: FxHashMap<OsmNodeId, (usize, &Node)> =
-                nodes.iter().enumerate().map(|n| (n.1.osm_id, n)).collect();
-            let mut edges_replace: Vec<Edge> = vec![];
-            for edge in edges {
-                if map.contains_key(&edge.source_osm) & map.contains_key(&edge.dest_osm) {
-                    edges_replace.push(edge);
+                } else {
+                    Some(Node::new(n.id.0.try_into().unwrap(), lat, lng))
                 }
             }
-            edges = edges_replace;
-        }
+            _ => None,
+        })
+        .collect();
+    debug!(
+        "Collected {} nodes, skipped {} outside the geometry",
+        all_nodes.len(),
+        skipped_nodes
+    );
 
-        self.rename_node_ids_and_calculate_node_metrics(&mut nodes, &mut edges);
+    // Build the projections once and project every node once.
+    let from = proj4rs::Proj::from_epsg_code(source_crs).unwrap();
+    let to = proj4rs::Proj::from_epsg_code(target_crs).unwrap();
+    let projected: FxHashMap<OsmNodeId, (f64, f64)> = all_nodes
+        .iter()
+        .map(|n| (n.osm_id, project(&from, &to, n)))
+        .collect();
 
-        debug!("Deleting duplicate and dominated edges");
-
-        self.delete_duplicate_edges(&mut edges);
-        edges = self.delete_dominated_edges(edges);
-        (nodes, edges)
-    }
-
-    fn collect_node_ids(
-        &self,
-        ids: Receiver<osmpbfreader::NodeId>,
-    ) -> Receiver<FxHashSet<osmpbfreader::NodeId>> {
-        let (send, recv) = channel();
-
-        spawn(move || {
-            let mut set = FxHashSet::default();
-            for id in ids {
-                set.insert(id);
+    edges
+        .into_iter()
+        .zip(id_sets)
+        .map(|(mut edges, ids)| {
+            let nodes: Vec<Node> = if networks.len() == 1 {
+                all_nodes.clone()
+            } else {
+                all_nodes
+                    .iter()
+                    .filter(|n| ids.contains(&osmpbfreader::NodeId(n.osm_id as i64)))
+                    .copied()
+                    .collect()
+            };
+            if filter_geometry.is_some() {
+                debug!("Filtering nodes and edges based on geometry");
+                // An edge's endpoints are in its own network's id set, so being
+                // projected means being one of this network's kept nodes.
+                edges.retain(|e| {
+                    projected.contains_key(&e.source_osm) && projected.contains_key(&e.dest_osm)
+                });
             }
-            send.send(set)
-                .expect("Cannot send node ids back to main thread");
-        });
-        recv
-    }
+            calculate_lengths(&projected, &mut edges);
 
-    fn process_way(&self, w: &Way, id_sender: &Sender<osmpbfreader::NodeId>) -> Vec<Edge> {
-        let mut edges = Vec::new();
-        if self.edge_filter.is_invalid(&w.tags) {
-            return edges;
-        }
-        let is_one_way = !self.reverse_edges && self.is_one_way(w);
-        let speed_class = self.edge_filter.speed_class(&w.tags);
-        for (index, node) in w.nodes[0..(w.nodes.len() - 1)].iter().enumerate() {
-            id_sender.send(*node).expect("could not send id to id set");
+            debug!("Deleting duplicate and dominated edges");
+            delete_duplicate_edges(&mut edges);
+            let edges = delete_dominated_edges(edges);
+            (nodes, edges)
+        })
+        .collect()
+}
+
+/// Appends the edges of `w` to `edges` if the way belongs to `network`;
+/// returns whether it does.
+fn process_way(network: &Network, w: &Way, edges: &mut Vec<Edge>) -> bool {
+    if network.edge_filter.is_invalid(&w.tags) {
+        return false;
+    }
+    let is_one_way = !network.reverse_edges && is_one_way(w);
+    let speed_class = network.edge_filter.speed_class(&w.tags);
+    for (index, node) in w.nodes[0..(w.nodes.len() - 1)].iter().enumerate() {
+        let edge = Edge::with_speed_class(
+            node.0 as OsmNodeId,
+            w.nodes[index + 1].0 as OsmNodeId,
+            speed_class,
+        );
+        edges.push(edge);
+        if !is_one_way {
             let edge = Edge::with_speed_class(
-                node.0 as OsmNodeId,
                 w.nodes[index + 1].0 as OsmNodeId,
+                node.0 as OsmNodeId,
                 speed_class,
             );
             edges.push(edge);
-            if !is_one_way {
-                let edge = Edge::with_speed_class(
-                    w.nodes[index + 1].0 as OsmNodeId,
-                    node.0 as OsmNodeId,
-                    speed_class,
-                );
-                edges.push(edge);
-            }
-        }
-
-        id_sender
-            .send(*w.nodes.last().unwrap())
-            .expect("could not send id to id set");
-        edges
-    }
-    fn is_one_way(&self, way: &Way) -> bool {
-        let one_way = way.tags.get("oneway");
-        let highway = way.tags.get("highway");
-        let junction = way.tags.get("junction");
-        match one_way.map(smartstring::SmartString::as_ref) {
-            Some("yes") | Some("true") => true,
-            Some("no") | Some("false") => false,
-            _ => {
-                highway.map(|h| h == "motorway").unwrap_or(false)
-                    || junction
-                        .map(|j| j == "roundabout" || j == "circular")
-                        .unwrap_or(false)
-            }
         }
     }
+    true
+}
 
-    fn rename_node_ids_and_calculate_node_metrics(&self, nodes: &mut [Node], edges: &mut [Edge]) {
-        // Build the projections once and project every node once.
-        let from = proj4rs::Proj::from_epsg_code(self.source_crs).unwrap();
-        let to = proj4rs::Proj::from_epsg_code(self.target_crs).unwrap();
-        let map: FxHashMap<OsmNodeId, (f64, f64)> = nodes
-            .iter()
-            .map(|n| (n.osm_id, project(&from, &to, n)))
-            .collect();
-        for e in edges.iter_mut() {
-            let (sx, sy) = map[&e.source_osm];
-            let (dx, dy) = map[&e.dest_osm];
-            e.length = (sx - dx).hypot(sy - dy);
+fn is_one_way(way: &Way) -> bool {
+    let one_way = way.tags.get("oneway");
+    let highway = way.tags.get("highway");
+    let junction = way.tags.get("junction");
+    match one_way.map(smartstring::SmartString::as_ref) {
+        Some("yes") | Some("true") => true,
+        Some("no") | Some("false") => false,
+        _ => {
+            highway.map(|h| h == "motorway").unwrap_or(false)
+                || junction
+                    .map(|j| j == "roundabout" || j == "circular")
+                    .unwrap_or(false)
         }
     }
+}
 
-    fn delete_duplicate_edges(&self, edges: &mut Vec<Edge>) {
-        edges.sort_by(|e1, e2| {
-            let mut result = e1.source_osm.cmp(&e2.source_osm);
-            if result == Ordering::Equal {
-                result = e1.dest_osm.cmp(&e2.dest_osm);
-            }
-            if result == Ordering::Equal {
-                result = e1.speed_class.cmp(&e2.speed_class);
-            }
-            if result == Ordering::Equal {
-                result = e1
-                    .length
-                    .partial_cmp(&e2.length)
-                    .expect("Failure in comparing values");
-            }
-            result
-        });
-        edges.dedup();
+fn calculate_lengths(projected: &FxHashMap<OsmNodeId, (f64, f64)>, edges: &mut [Edge]) {
+    for e in edges.iter_mut() {
+        let (sx, sy) = projected[&e.source_osm];
+        let (dx, dy) = projected[&e.dest_osm];
+        e.length = (sx - dx).hypot(sy - dy);
     }
+}
 
-    fn delete_dominated_edges(&self, edges: Vec<Edge>) -> Vec<Edge> {
-        let mut indices = ::std::collections::BTreeSet::new();
-        for i in 1..edges.len() {
-            let first = &edges[i - 1];
-            let second = &edges[i];
-            // Parallel edges with a different speed class are all kept: which one
-            // is faster depends on the consumer's km/h mapping.
-            if !(first.source_osm == second.source_osm
-                && first.dest_osm == second.dest_osm
-                && first.speed_class == second.speed_class)
-            {
-                continue;
-            }
-            if first.length <= second.length {
-                indices.insert(i);
-            }
+fn delete_duplicate_edges(edges: &mut Vec<Edge>) {
+    edges.sort_by(|e1, e2| {
+        let mut result = e1.source_osm.cmp(&e2.source_osm);
+        if result == Ordering::Equal {
+            result = e1.dest_osm.cmp(&e2.dest_osm);
         }
-        edges
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| !indices.contains(i))
-            .map(|(_, e)| e)
-            .collect()
+        if result == Ordering::Equal {
+            result = e1.speed_class.cmp(&e2.speed_class);
+        }
+        if result == Ordering::Equal {
+            result = e1
+                .length
+                .partial_cmp(&e2.length)
+                .expect("Failure in comparing values");
+        }
+        result
+    });
+    edges.dedup();
+}
+
+fn delete_dominated_edges(edges: Vec<Edge>) -> Vec<Edge> {
+    let mut indices = ::std::collections::BTreeSet::new();
+    for i in 1..edges.len() {
+        let first = &edges[i - 1];
+        let second = &edges[i];
+        // Parallel edges with a different speed class are all kept: which one
+        // is faster depends on the consumer's km/h mapping.
+        if !(first.source_osm == second.source_osm
+            && first.dest_osm == second.dest_osm
+            && first.speed_class == second.speed_class)
+        {
+            continue;
+        }
+        if first.length <= second.length {
+            indices.insert(i);
+        }
     }
+    edges
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !indices.contains(i))
+        .map(|(_, e)| e)
+        .collect()
 }
 
 pub type OsmNodeId = u64;
