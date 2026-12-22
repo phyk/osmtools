@@ -9,8 +9,8 @@ use osmpbfreader::{Node, OsmObj, OsmPbfReader};
 use polars::prelude::DataFrame;
 use polars_io::SerReader;
 use proj4rs::Proj;
+use rustc_hash::FxHashMap;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::iter::zip;
@@ -524,7 +524,7 @@ impl Category {
     }
 }
 
-type TagLookup = HashMap<(&'static str, &'static str), Category>;
+type TagLookup = FxHashMap<(&'static str, &'static str), Category>;
 
 fn tag_lookup() -> &'static TagLookup {
     static LOOKUP: OnceLock<TagLookup> = OnceLock::new();
@@ -538,7 +538,7 @@ fn tag_lookup() -> &'static TagLookup {
             (Category::Grocery, GROCERY_ATTRIBUTES),
             (Category::Shops, SHOPS_QUERY),
         ];
-        let mut map = TagLookup::new();
+        let mut map = TagLookup::default();
         for (category, pairs) in tables {
             for &pair in pairs {
                 // Higher-priority categories are inserted first and keep the pair.
