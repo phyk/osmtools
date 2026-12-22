@@ -19,12 +19,12 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 use osmpbfreader::{OsmObj, OsmPbfReader, Way};
 use proj4rs::transform::{Transform, TransformClosure};
 
-use super::metrics::{Distance_, EdgeFilter, NodeMetric};
+use super::metrics::EdgeFilter;
 use super::speed_class::SpeedClass;
 use log::debug;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
-use std::collections::hash_map::HashMap;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Display;
 use std::fs::File;
@@ -125,7 +125,7 @@ impl<Filter: EdgeFilter> OsmLoaderBuilder<Filter> {
             },
             filter_geometry: Clone::clone(&self.filter_geometry),
             source_crs,
-            target_crs: target_crs.clone(),
+            target_crs: *target_crs,
             reverse_edges: match self.reverse_edges {
                 Some(ref value) => Clone::clone(value),
                 None => false,
@@ -196,7 +196,7 @@ impl<Filter: EdgeFilter> Loader<Filter> {
         debug!("Collected {} nodes", nodes.len());
         if self.filter_geometry.is_some() {
             debug!("Filtering nodes and edges based on geometry");
-            let map: HashMap<OsmNodeId, (usize, &Node)> =
+            let map: FxHashMap<OsmNodeId, (usize, &Node)> =
                 nodes.iter().enumerate().map(|n| (n.1.osm_id, n)).collect();
             let mut edges_replace: Vec<Edge> = vec![];
             for edge in edges {
@@ -219,11 +219,11 @@ impl<Filter: EdgeFilter> Loader<Filter> {
     fn collect_node_ids(
         &self,
         ids: Receiver<osmpbfreader::NodeId>,
-    ) -> Receiver<HashSet<osmpbfreader::NodeId>> {
+    ) -> Receiver<FxHashSet<osmpbfreader::NodeId>> {
         let (send, recv) = channel();
 
         spawn(move || {
-            let mut set = HashSet::new();
+            let mut set = FxHashSet::default();
             for id in ids {
                 set.insert(id);
             }
@@ -238,12 +238,7 @@ impl<Filter: EdgeFilter> Loader<Filter> {
         if self.edge_filter.is_invalid(&w.tags) {
             return edges;
         }
-        let is_one_way: bool;
-        if self.reverse_edges {
-            is_one_way = false;
-        } else {
-            is_one_way = self.is_one_way(w);
-        }
+        let is_one_way = !self.reverse_edges && self.is_one_way(w);
         let speed_class = self.edge_filter.speed_class(&w.tags);
         for (index, node) in w.nodes[0..(w.nodes.len() - 1)].iter().enumerate() {
             id_sender.send(*node).expect("could not send id to id set");
@@ -285,14 +280,17 @@ impl<Filter: EdgeFilter> Loader<Filter> {
     }
 
     fn rename_node_ids_and_calculate_node_metrics(&self, nodes: &mut [Node], edges: &mut [Edge]) {
-        let map: HashMap<OsmNodeId, &Node> = nodes.iter().map(|n| (n.osm_id, n)).collect();
+        // Build the projections once and project every node once.
+        let from = proj4rs::Proj::from_epsg_code(self.source_crs).unwrap();
+        let to = proj4rs::Proj::from_epsg_code(self.target_crs).unwrap();
+        let map: FxHashMap<OsmNodeId, (f64, f64)> = nodes
+            .iter()
+            .map(|n| (n.osm_id, project(&from, &to, n)))
+            .collect();
         for e in edges.iter_mut() {
-            let source = map[&e.source_osm];
-            let dest = map[&e.dest_osm];
-
-            e.length = Distance_
-                .calc(source, dest, self.source_crs, self.target_crs)
-                .expect("Cannot calculate distance");
+            let (sx, sy) = map[&e.source_osm];
+            let (dx, dy) = map[&e.dest_osm];
+            e.length = (sx - dx).hypot(sy - dy);
         }
     }
 
@@ -406,5 +404,37 @@ impl PartialEq for Edge {
             && self.dest_osm == rhs.dest_osm
             && self.length == rhs.length
             && self.speed_class == rhs.speed_class
+    }
+}
+
+/// Projects a node's WGS84 coordinates from `from` to `to`, returning (x, y).
+fn project(from: &proj4rs::Proj, to: &proj4rs::Proj, n: &Node) -> (f64, f64) {
+    let mut p = geo::Point::new(n.long, n.lat).to_radians();
+    proj4rs::transform::transform(from, to, &mut p).unwrap();
+    (p.x(), p.y())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::test_utils::assert_distance_eq;
+
+    fn projected_distance(a: &Node, b: &Node) -> f64 {
+        let from = proj4rs::Proj::from_epsg_code(4326).unwrap();
+        let to = proj4rs::Proj::from_epsg_code(4839).unwrap();
+        let (ax, ay) = project(&from, &to, a);
+        let (bx, by) = project(&from, &to, b);
+        (ax - bx).hypot(ay - by)
+    }
+
+    #[test]
+    fn test_distance_with_crs() {
+        let source = Node::new(1, 51.2075825, 3.2284262);
+        let target = Node::new(2, 51.2076861, 3.2286302);
+        assert_distance_eq(projected_distance(&source, &target), 18.315216245523892);
+
+        let source = Node::new(1, 51.207997, 3.22208);
+        let target = Node::new(2, 51.208031, 3.2220472);
+        assert_distance_eq(projected_distance(&source, &target), 4.418689127008047);
     }
 }
