@@ -10,11 +10,12 @@ use polars::prelude::DataFrame;
 use polars_io::SerReader;
 use proj4rs::Proj;
 use serde::Serialize;
-use smartstring::{LazyCompact, SmartString};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::iter::zip;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub struct PoiLoader {
     pbf_path: PathBuf,
@@ -95,7 +96,7 @@ impl PoiLoaderBuilder {
     }
     pub fn nodes_to_match_parquet<VALUE: Into<String>>(&mut self, value: VALUE) -> &mut Self {
         let new = self;
-        return match File::open(value.into()) {
+        match File::open(value.into()) {
             Ok(file) => {
                 let node_reader = BufReader::new(file);
                 let reader = polars_io::parquet::read::ParquetReader::new(node_reader)
@@ -108,7 +109,7 @@ impl PoiLoaderBuilder {
                 warn!("The supplied File could not be opened for matching nodes");
                 new
             }
-        };
+        }
     }
     pub fn nodes_to_match_polars(&mut self, df: DataFrame) -> &mut Self {
         let new = self;
@@ -117,19 +118,16 @@ impl PoiLoaderBuilder {
                 df.column("osm_id")
                     .unwrap()
                     .u64()
-                    .expect("wrong dtype on osm id")
-                    .into_iter(),
+                    .expect("wrong dtype on osm id"),
                 zip(
                     df.column("lat")
                         .unwrap()
                         .f64()
-                        .expect("Lat has wrong dtype")
-                        .into_iter(),
+                        .expect("Lat has wrong dtype"),
                     df.column("long")
                         .unwrap()
                         .f64()
-                        .expect("Long has wrong dtype")
-                        .into_iter(),
+                        .expect("Long has wrong dtype"),
                 ),
             )
             .map(|(osm_id, (lat, long))| {
@@ -222,15 +220,9 @@ impl PoiLoader {
         let way_nodes: Vec<Poi> = reader
             .get_objs_and_deps(|obj| {
                 obj.is_way()
-                    && PARKS_ATTRIBUTES.iter().any(|(k, v)| {
-                        if obj.tags().contains_key(*k) {
-                            let mut value = SmartString::<LazyCompact>::new();
-                            value.push_str(*v);
-                            obj.tags().get(*k) == Some(&value)
-                        } else {
-                            false
-                        }
-                    })
+                    && PARKS_ATTRIBUTES
+                        .iter()
+                        .any(|(k, v)| obj.tags().contains(k, v))
             })
             .unwrap()
             .iter()
@@ -266,9 +258,19 @@ fn process_potential_poi(
     proj_from: &proj4rs::Proj,
     proj_to: &proj4rs::Proj,
     kdtree: &ImmutableKdTree<f64, 2>,
-    nodes_to_match: &Vec<super::pbf::Node>,
+    nodes_to_match: &[super::pbf::Node],
     poi_type: Option<String>,
 ) -> Option<Poi> {
+    // Cheapest test first: most nodes have no tags we care about.
+    let poi_type = match poi_type {
+        Some(t) => t,
+        None => {
+            if n.tags.is_empty() {
+                return None;
+            }
+            identify_type(n)?
+        }
+    };
     let lat = f64::from(n.decimicro_lat) / 10_000_000.0;
     let lng = f64::from(n.decimicro_lon) / 10_000_000.0;
     let point_original = geo::Point::new(lng, lat);
@@ -276,45 +278,28 @@ fn process_potential_poi(
         .as_ref()
         .is_some_and(|f| !f.contains(&point_original))
     {
-        None
-    } else {
-        let mut point = geo::Point::new(lng, lat).to_radians();
-        proj4rs::transform::transform(proj_from, proj_to, &mut point).unwrap();
-        let nearest_node = kdtree.nearest_one::<SquaredEuclidean>(&[point.x(), point.y()]);
-        let osm_nearest_node: &super::pbf::Node = nodes_to_match
-            .get::<usize>(nearest_node.item as usize)
-            .expect("Impossible, all nodes have to exist");
-        if let Some(poi_type_) = poi_type {
-            Some(Poi::new(
-                n.id.0.try_into().unwrap(),
-                lat,
-                lng,
-                osm_nearest_node.osm_id,
-                nearest_node.distance.sqrt(),
-                poi_type_,
-            ))
-        } else {
-            match identify_type(&n) {
-                Some(v) => Some(Poi::new(
-                    n.id.0.try_into().unwrap(),
-                    lat,
-                    lng,
-                    osm_nearest_node.osm_id,
-                    nearest_node.distance.sqrt(),
-                    v,
-                )),
-                None => None,
-            }
-        }
+        return None;
     }
+    let mut point = geo::Point::new(lng, lat).to_radians();
+    proj4rs::transform::transform(proj_from, proj_to, &mut point).unwrap();
+    let nearest_node = kdtree.nearest_one::<SquaredEuclidean>(&[point.x(), point.y()]);
+    let osm_nearest_node = &nodes_to_match[nearest_node.item as usize];
+    Some(Poi::new(
+        n.id.0.try_into().unwrap(),
+        lat,
+        lng,
+        osm_nearest_node.osm_id,
+        nearest_node.distance.sqrt(),
+        poi_type,
+    ))
 }
 
-const PARKS_ATTRIBUTES: &[(&str, &str)] = &[("leisure", "park"), ("leisure", "dog park")];
+const PARKS_ATTRIBUTES: &[(&str, &str)] = &[("leisure", "park"), ("leisure", "dog_park")];
 const GROCERY_ATTRIBUTES: &[(&str, &str)] = &[
     ("shop", "alcohol"),
     ("shop", "bakery"),
     ("shop", "beverages"),
-    ("shop", "brewing supplies"),
+    ("shop", "brewing_supplies"),
     ("shop", "butcher"),
     ("shop", "cheese"),
     ("shop", "chocolate"),
@@ -324,10 +309,10 @@ const GROCERY_ATTRIBUTES: &[(&str, &str)] = &[
     ("shop", "deli"),
     ("shop", "dairy"),
     ("shop", "farm"),
-    ("shop", "frozen food"),
+    ("shop", "frozen_food"),
     ("shop", "greengrocer"),
-    ("shop", "health food"),
-    ("shop", "ice-cream"),
+    ("shop", "health_food"),
+    ("shop", "ice_cream"),
     ("shop", "pasta"),
     ("shop", "pastry"),
     ("shop", "seafood"),
@@ -335,17 +320,17 @@ const GROCERY_ATTRIBUTES: &[(&str, &str)] = &[
     ("shop", "tea"),
     ("shop", "water"),
     ("shop", "supermarket"),
-    ("shop", "department store"),
+    ("shop", "department_store"),
     ("shop", "general"),
     ("shop", "kiosk"),
     ("shop", "mall"),
 ];
 const EDUCATION_ATTRIBUTES: &[(&str, &str)] = &[
     ("amenity", "college"),
-    ("amenity", "driving school"),
+    ("amenity", "driving_school"),
     ("amenity", "kindergarten"),
-    ("amenity", "language school"),
-    ("amenity", "music school"),
+    ("amenity", "language_school"),
+    ("amenity", "music_school"),
     ("amenity", "school"),
     ("amenity", "university"),
 ];
@@ -354,69 +339,70 @@ const HEALTH_ATTRIBUTES: &[(&str, &str)] = &[
     ("amenity", "dentist"),
     ("amenity", "doctors"),
     ("amenity", "hospital"),
-    ("amenity", "nursing home"),
+    ("amenity", "nursing_home"),
     ("amenity", "pharmacy"),
-    ("amenity", "social facility"),
+    ("amenity", "social_facility"),
 ];
 const BANKS_ATTRIBUTES: &[(&str, &str)] = &[
     ("amenity", "atm"),
     ("amenity", "bank"),
-    ("amenity", "bureau de change"),
-    ("amenity", "post office"),
+    ("amenity", "bureau_de_change"),
+    ("amenity", "post_office"),
 ];
 const SUSTENANCE_ATTRIBUTES: &[(&str, &str)] = &[
     ("amenity", "restaurant"),
     ("amenity", "pub"),
     ("amenity", "bar"),
     ("amenity", "cafe"),
-    ("amenity", "fast-food"),
-    ("amenity", "food court"),
-    ("amenity", "ice-cream"),
+    ("amenity", "fast_food"),
+    ("amenity", "food_court"),
+    ("amenity", "ice_cream"),
     ("amenity", "biergarten"),
 ];
 const SHOPS_QUERY: &[(&str, &str)] = &[
-    ("shop", "department store"),
+    // The next four are also in GROCERY_ATTRIBUTES, which takes priority.
+    ("shop", "department_store"),
     ("shop", "general"),
     ("shop", "kiosk"),
     ("shop", "mall"),
     ("shop", "wholesale"),
-    ("shop", "baby goods"),
+    ("shop", "baby_goods"),
     ("shop", "bag"),
     ("shop", "boutique"),
     ("shop", "clothes"),
     ("shop", "fabric"),
-    ("shop", "fashion accessories"),
+    ("shop", "fashion_accessories"),
     ("shop", "jewelry"),
     ("shop", "leather"),
     ("shop", "watches"),
     ("shop", "wool"),
     ("shop", "charity"),
-    ("shop", "secondhand"),
-    ("shop", "variety store"),
+    ("shop", "second_hand"),
+    ("shop", "variety_store"),
     ("shop", "beauty"),
     ("shop", "chemist"),
     ("shop", "cosmetics"),
     ("shop", "erotic"),
     ("shop", "hairdresser"),
-    ("shop", "hairdresser supply"),
-    ("shop", "hearing aids"),
+    ("shop", "hairdresser_supply"),
+    ("shop", "hearing_aids"),
     ("shop", "herbalist"),
     ("shop", "massage"),
-    ("shop", "medical supply"),
-    ("shop", "nutrition supplements"),
+    ("shop", "medical_supply"),
+    ("shop", "nutrition_supplements"),
     ("shop", "optician"),
     ("shop", "perfumery"),
     ("shop", "tattoo"),
     ("shop", "agrarian"),
     ("shop", "appliance"),
-    ("shop", "bathroom furnishing"),
-    ("shop", "do-it-yourself"),
+    ("shop", "bathroom_furnishing"),
+    ("shop", "doityourself"),
     ("shop", "electrical"),
     ("shop", "energy"),
-    ("shop", "ﬁreplace"),
-    ("shop", "ﬂorist"),
-    ("shop", "garden centre"),
-    ("shop", "garden furniture"),
+    ("shop", "fireplace"),
+    ("shop", "florist"),
+    ("shop", "garden_centre"),
+    ("shop", "garden_furniture"),
     // ("shop", "gas"),
     ("amenity", "fuel"),
     ("shop", "glaziery"),
@@ -433,39 +419,38 @@ const SHOPS_QUERY: &[(&str, &str)] = &[
     ("shop", "carpet"),
     ("shop", "curtain"),
     ("shop", "doors"),
-    ("shop", "ﬂooring"),
+    ("shop", "flooring"),
     ("shop", "furniture"),
-    ("shop", "household linen"),
-    ("shop", "interior decoration"),
+    ("shop", "household_linen"),
+    ("shop", "interior_decoration"),
     ("shop", "kitchen"),
     ("shop", "lighting"),
     ("shop", "tiles"),
-    ("shop", "window blind"),
+    ("shop", "window_blind"),
     ("shop", "computer"),
     ("shop", "electronics"),
-    ("shop", "hiﬁ"),
-    ("shop", "mobile phone"),
-    ("shop", "radio-technics"),
-    ("shop", "vacuum cleaner"),
+    ("shop", "hifi"),
+    ("shop", "mobile_phone"),
+    ("shop", "radiotechnics"),
+    ("shop", "vacuum_cleaner"),
     ("shop", "bicycle"),
     ("shop", "boat"),
     ("shop", "car"),
-    ("shop", "car"),
-    ("shop", "repair"),
-    ("shop", "car parts"),
+    ("shop", "car_repair"),
+    ("shop", "car_parts"),
     ("shop", "caravan"),
     ("shop", "fuel"),
-    ("shop", "ﬁshing"),
+    ("shop", "fishing"),
     ("shop", "golf"),
     ("shop", "hunting"),
-    ("shop", "jet ski"),
-    ("shop", "military surplus"),
+    ("shop", "jetski"),
+    ("shop", "military_surplus"),
     ("shop", "motorcycle"),
     ("shop", "outdoor"),
-    ("shop", "scuba diving"),
+    ("shop", "scuba_diving"),
     ("shop", "ski"),
     ("shop", "snowmobile"),
-    ("shop", "swimming pool"),
+    ("shop", "swimming_pool"),
     ("shop", "trailer"),
     ("shop", "tyres"),
     ("shop", "art"),
@@ -475,12 +460,12 @@ const SHOPS_QUERY: &[(&str, &str)] = &[
     ("shop", "games"),
     ("shop", "model"),
     ("shop", "music"),
-    ("shop", "musical instrument"),
+    ("shop", "musical_instrument"),
     ("shop", "photo"),
     ("shop", "camera"),
     ("shop", "trophy"),
     ("shop", "video"),
-    ("shop", "videogames"),
+    ("shop", "video_games"),
     ("shop", "anime"),
     ("shop", "books"),
     ("shop", "gift"),
@@ -490,63 +475,135 @@ const SHOPS_QUERY: &[(&str, &str)] = &[
     ("shop", "ticket"),
     ("shop", "bookmaker"),
     ("shop", "cannabis"),
-    ("shop", "copy node"),
-    ("shop", "drycleaning"),
+    ("shop", "copyshop"),
+    ("shop", "dry_cleaning"),
     ("shop", "e-cigarette"),
-    ("shop", "funeral directors"),
+    ("shop", "funeral_directors"),
     ("shop", "laundry"),
-    ("shop", "moneylender"),
+    ("shop", "money_lender"),
     ("shop", "party"),
     ("shop", "pawnbroker"),
     ("shop", "pet"),
-    ("shop", "pet"),
-    ("shop", "grooming"),
-    ("shop", "pest control"),
+    ("shop", "pet_grooming"),
+    ("shop", "pest_control"),
     ("shop", "pyrotechnics"),
     ("shop", "religion"),
-    ("shop", "storage rental"),
+    ("shop", "storage_rental"),
     ("shop", "tobacco"),
     ("shop", "toys"),
-    ("shop", "travel agency"),
+    ("shop", "travel_agency"),
     ("shop", "vacant"),
     ("shop", "weapons"),
     ("shop", "outpost"),
 ];
 
+/// POI categories, declared in priority order: when a node matches several
+/// categories, the one declared first wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Category {
+    Parks,
+    Banks,
+    Health,
+    Education,
+    Sustenance,
+    Grocery,
+    Shops,
+}
+
+impl Category {
+    fn name(self) -> &'static str {
+        match self {
+            Category::Parks => "Parks",
+            Category::Banks => "Banks",
+            Category::Health => "Health",
+            Category::Education => "Education",
+            Category::Sustenance => "Sustenance",
+            Category::Grocery => "Grocery",
+            Category::Shops => "Shops",
+        }
+    }
+}
+
+type TagLookup = HashMap<(&'static str, &'static str), Category>;
+
+fn tag_lookup() -> &'static TagLookup {
+    static LOOKUP: OnceLock<TagLookup> = OnceLock::new();
+    LOOKUP.get_or_init(|| {
+        let tables: [(Category, &[(&str, &str)]); 7] = [
+            (Category::Parks, PARKS_ATTRIBUTES),
+            (Category::Banks, BANKS_ATTRIBUTES),
+            (Category::Health, HEALTH_ATTRIBUTES),
+            (Category::Education, EDUCATION_ATTRIBUTES),
+            (Category::Sustenance, SUSTENANCE_ATTRIBUTES),
+            (Category::Grocery, GROCERY_ATTRIBUTES),
+            (Category::Shops, SHOPS_QUERY),
+        ];
+        let mut map = TagLookup::new();
+        for (category, pairs) in tables {
+            for &pair in pairs {
+                // Higher-priority categories are inserted first and keep the pair.
+                map.entry(pair).or_insert(category);
+            }
+        }
+        map
+    })
+}
+
 fn identify_type(n: &Node) -> Option<String> {
-    let is_park = PARKS_ATTRIBUTES.iter().any(|(k, v)| n.tags.contains(k, v));
-    if is_park {
-        return Some("Parks".into());
-    }
-    let is_bank = BANKS_ATTRIBUTES.iter().any(|(k, v)| n.tags.contains(k, v));
-    if is_bank {
-        return Some("Banks".into());
-    }
-    let is_health = HEALTH_ATTRIBUTES.iter().any(|(k, v)| n.tags.contains(k, v));
-    if is_health {
-        return Some("Health".into());
-    }
-    let is_education = EDUCATION_ATTRIBUTES
+    let lookup = tag_lookup();
+    n.tags
         .iter()
-        .any(|(k, v)| n.tags.contains(k, v));
-    if is_education {
-        return Some("Education".into());
+        .filter_map(|(k, v)| lookup.get(&(k.as_str(), v.as_str())).copied())
+        .min()
+        .map(|c| c.name().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::identify_type;
+    use osmpbfreader::{Node, NodeId, Tags};
+
+    fn node(tags: &[(&str, &str)]) -> Node {
+        let mut t = Tags::new();
+        for (k, v) in tags {
+            t.insert((*k).into(), (*v).into());
+        }
+        Node {
+            id: NodeId(1),
+            tags: t,
+            decimicro_lat: 0,
+            decimicro_lon: 0,
+        }
     }
-    let is_sustenance = SUSTENANCE_ATTRIBUTES
-        .iter()
-        .any(|(k, v)| n.tags.contains(k, v));
-    if is_sustenance {
-        return Some("Sustenance".into());
+
+    #[test]
+    fn identify_type_underscore_value() {
+        assert_eq!(
+            identify_type(&node(&[("amenity", "fast_food")])).as_deref(),
+            Some("Sustenance")
+        );
+        assert_eq!(
+            identify_type(&node(&[("leisure", "dog_park")])).as_deref(),
+            Some("Parks")
+        );
     }
-    let is_grocery = GROCERY_ATTRIBUTES
-        .iter()
-        .any(|(k, v)| n.tags.contains(k, v));
-    if is_grocery {
-        return Some("Grocery".into());
+
+    #[test]
+    fn identify_type_priority() {
+        // Banks outranks Shops; Grocery outranks Shops for shared pairs.
+        assert_eq!(
+            identify_type(&node(&[("shop", "books"), ("amenity", "atm")])).as_deref(),
+            Some("Banks")
+        );
+        assert_eq!(
+            identify_type(&node(&[("shop", "kiosk")])).as_deref(),
+            Some("Grocery")
+        );
     }
-    let is_shop = SHOPS_QUERY.iter().any(|(k, v)| n.tags.contains(k, v));
-    if is_shop {
-        return Some("Shops".into());
+
+    #[test]
+    fn identify_type_none() {
+        assert_eq!(identify_type(&node(&[])), None);
+        assert_eq!(identify_type(&node(&[("name", "Foo")])), None);
     }
-    None
 }
