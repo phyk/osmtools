@@ -15,14 +15,11 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
-use super::pbf::{MetricIndices, Node};
+use super::pbf::MetricIndices;
 use super::speed_class::SpeedClass;
 use super::units::*;
 
-use geo::{Distance, Euclidean};
-use geo_types::Point;
 use osmpbfreader::Tags;
-use proj4rs::proj;
 use smartstring::{LazyCompact, SmartString};
 
 use std::rc::Rc;
@@ -53,35 +50,8 @@ pub trait TagMetric<T>: Metric {
     fn calc(&self, tags: &Tags) -> MetricResult<T>;
 }
 
-pub trait NodeMetric<T>: Metric {
-    fn calc(&self, source: &Node, target: &Node, from_crs: u16, to_crs: u16) -> MetricResult<T>;
-}
-
 pub trait CostMetric<T>: Metric {
     fn calc(&self, costs: &[f64], map: &MetricIndices) -> MetricResult<T>;
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-pub struct Distance_;
-metric!(Distance_);
-
-impl NodeMetric<Meters> for Distance_ {
-    fn calc(
-        &self,
-        source: &Node,
-        target: &Node,
-        from_crs: u16,
-        target_crs: u16,
-    ) -> MetricResult<Meters> {
-        let src_proj = proj::Proj::from_epsg_code(from_crs).unwrap();
-        let target_proj = proj::Proj::from_epsg_code(target_crs).unwrap();
-        let mut source_point = Point::new(source.long, source.lat).to_radians();
-        let mut target_point = Point::new(target.long, target.lat).to_radians();
-        proj4rs::transform::transform(&src_proj, &target_proj, &mut source_point).unwrap();
-        proj4rs::transform::transform(&src_proj, &target_proj, &mut target_point).unwrap();
-        Ok(Meters(Euclidean.distance(source_point, target_point)))
-    }
 }
 
 #[allow(dead_code)]
@@ -145,15 +115,6 @@ where
 {
     fn calc(&self, costs: &[f64], map: &MetricIndices) -> MetricResult<f64> {
         CostMetric::<Seconds>::calc(self, costs, map).map(|c| c.0)
-    }
-}
-
-impl<T> NodeMetric<f64> for T
-where
-    T: NodeMetric<Meters>,
-{
-    fn calc(&self, source: &Node, target: &Node, from_crs: u16, to_crs: u16) -> MetricResult<f64> {
-        NodeMetric::<Meters>::calc(self, source, target, from_crs, to_crs).map(|c| c.0)
     }
 }
 
@@ -405,9 +366,6 @@ impl EdgeFilter for CarEdgeFilter {
 
 #[cfg(test)]
 mod tests {
-    use crate::pbfextractor::metrics;
-    use crate::utils::test_utils::assert_distance_eq;
-
     use super::*;
     use crate::pbfextractor::speed_class::{Highway, SpeedZone};
 
@@ -427,42 +385,5 @@ mod tests {
         assert_eq!(class.maxspeed_zone, Some(SpeedZone::Urban));
         assert_eq!(class.highway, Some(Highway::Primary));
         assert!(WalkingEdgeFilter.speed_class(&primary).is_none());
-    }
-
-    #[test]
-    fn test_distance_with_crs() {
-        let source = Node {
-            osm_id: 1,
-            lat: 51.2075825,
-            long: 3.2284262,
-        };
-        let target = Node {
-            osm_id: 2,
-            lat: 51.2076861,
-            long: 3.2286302,
-        };
-        let from_crs = 4326;
-        let to_crs = 4839;
-
-        let dist: Result<metrics::Meters, MetricError> =
-            Distance_.calc(&source, &target, from_crs, to_crs);
-        assert_distance_eq(dist.unwrap().0, 18.315216245523892);
-
-        let source = Node {
-            osm_id: 1,
-            lat: 51.207997,
-            long: 3.22208,
-        };
-        let target = Node {
-            osm_id: 2,
-            lat: 51.208031,
-            long: 3.2220472,
-        };
-        let from_crs = 4326;
-        let to_crs = 4839;
-
-        let dist: Result<metrics::Meters, MetricError> =
-            Distance_.calc(&source, &target, from_crs, to_crs);
-        assert_distance_eq(dist.unwrap().0, 4.418689127008047);
     }
 }
