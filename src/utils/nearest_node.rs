@@ -5,7 +5,7 @@ use kiddo::{ImmutableKdTree, SquaredEuclidean};
 use polars::prelude::*;
 use proj4rs;
 
-pub fn add_nearest_node_to_geo_df<'a>(
+pub fn add_nearest_node_to_geo_df(
     geo_df: DataFrame,
     nodes_to_match: &DataFrame,
     target_crs: u16,
@@ -16,7 +16,7 @@ pub fn add_nearest_node_to_geo_df<'a>(
         .column("lat")?
         .f64()?
         .into_iter()
-        .zip(nodes_to_match.column("long")?.f64()?.into_iter())
+        .zip(nodes_to_match.column("long")?.f64()?)
         .map(|(lat, long)| Point::new(long.unwrap(), lat.unwrap()).to_radians())
         .collect();
     nodes
@@ -28,7 +28,7 @@ pub fn add_nearest_node_to_geo_df<'a>(
         .column("lat")?
         .f64()?
         .into_iter()
-        .zip(geo_df.column("long")?.f64()?.into_iter())
+        .zip(geo_df.column("long")?.f64()?)
         .map(|(lat, long)| {
             let mut point = Point::new(long.unwrap(), lat.unwrap()).to_radians();
             proj4rs::transform::transform(&proj_from, &proj_to, &mut point).unwrap();
@@ -45,11 +45,11 @@ pub fn add_nearest_node_to_geo_df<'a>(
         .unzip();
     let series_nearest_node = Series::new("nearest_node_osm_id".into(), id);
     let series_nearest_distance = Series::new("nearest_node_distance".into(), dist);
-    return geo_df
+    geo_df
         .lazy()
         .with_columns([series_nearest_node.lit(), series_nearest_distance.lit()])
         .collect()
-        .map_err(|e| e.into());
+        .map_err(|e| e.into())
 }
 
 #[cfg(test)]
