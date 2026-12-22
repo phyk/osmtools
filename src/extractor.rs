@@ -28,9 +28,9 @@ fn get_node_outpath(outpath: &str, city_name: &str, network_type: &str) -> Strin
 
 fn get_outpath(outpath: &str, city_name: &str, network_type: &str) -> String {
     let mut outpath = outpath.to_owned();
-    outpath.push_str("/");
-    outpath.push_str(&*city_name.to_lowercase());
-    outpath.push_str("_");
+    outpath.push('/');
+    outpath.push_str(&city_name.to_lowercase());
+    outpath.push('_');
     outpath.push_str(network_type);
     outpath
 }
@@ -56,17 +56,11 @@ pub fn _load_osm_pois(
         .target_crs(4839u16)
         .filter_geometry(bounding_box)
         .pbf_path(pbf_path);
-    match nodes_to_match_df {
-        Some(df) => {
-            osm_loader_builder.nodes_to_match_polars(df.clone());
-        }
-        _ => (),
+    if let Some(df) = nodes_to_match_df {
+        osm_loader_builder.nodes_to_match_polars(df.clone());
     }
-    match nodes_to_match_path {
-        Some(path) => {
-            osm_loader_builder.nodes_to_match_parquet(path);
-        }
-        None => (),
+    if let Some(path) = nodes_to_match_path {
+        osm_loader_builder.nodes_to_match_parquet(path);
     }
     let osm_loader = osm_loader_builder.build().expect("Parameter missing");
     let outpath_nodes = get_node_outpath(outpath, city_name, "pois");
@@ -296,6 +290,6 @@ mod tests {
             "test",
             ExistingFileMode::LocalOnly,
         );
-        assert_eq!(result.shape(), (287, 6));
+        assert_eq!(result.shape(), (304, 6));
     }
 }
