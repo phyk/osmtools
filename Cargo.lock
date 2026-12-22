@@ -1865,6 +1865,7 @@ dependencies = [
  "polars-io",
  "proj4rs",
  "reqwest",
+ "rustc-hash",
  "serde",
  "smartstring",
 ]

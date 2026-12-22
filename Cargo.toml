@@ -17,5 +17,6 @@ polars={ version="0.51", features=["dtype-struct", "lazy"] }
 polars-io={ version="0.51", features=["parquet"] }
 proj4rs={ version="0.1.8", features=["crs-definitions", "geo-types"] }
 reqwest={ version="0.12.23", features=["blocking"] }
+rustc-hash="2"
 serde="1.0.219"
 smartstring="1.0.1"
